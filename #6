@@ -1,0 +1,123 @@
+-- Zero-framework Client Gas Sensor HUD
+-- Read-only presentation layer: displays authoritative snapshots from server/fuel.lua.
+
+local currentSensor = nil -- { plate, modelId, liters, capacity, pct, status }
+
+-- HUD placement & color palette (normalized 0.0 - 1.0 screen coordinates)
+local HUD = {
+    x = 0.165,          -- Bottom-left, just right of the minimap
+    y = 0.935,
+    width = 0.085,
+    height = 0.014,
+    useNui = false,     -- Set true if you also forward snapshots to an HTML/JS NUI
+    colors = {
+        OK       = { r = 46,  g = 204, b = 113, a = 220 }, -- Green
+        LOW      = { r = 241, g = 196, b = 15,  a = 235 }, -- Yellow
+        CRITICAL = { r = 231, g = 76,  b = 60,  a = 245 }, -- Red
+        EMPTY    = { r = 192, g = 57,  b = 43,  a = 255 }, -- Dark Red
+    },
+}
+
+--- Normalizes a plate string to match server/fuel.lua keys.
+local function normalizePlate(plate)
+    if type(plate) ~= "string" then return nil end
+    local cleaned = plate:gsub("%s+", ""):upper()
+    return (#cleaned > 0) and cleaned or nil
+end
+
+--- Helper to draw crisp, outlined HUD text.
+local function drawText(text, x, y, scale, r, g, b, a)
+    SetTextFont(4)
+    SetTextProportional(false)
+    SetTextScale(scale, scale)
+    SetTextColour(r, g, b, a)
+    SetTextDropShadow(0, 0, 0, 0, 200)
+    SetTextOutline()
+    BeginTextCommandDisplayText("STRING")
+    AddTextComponentSubstringPlayerName(text)
+    EndTextCommandDisplayText(x, y)
+end
+
+--- Applies a validated sensor snapshot and optionally forwards it to NUI.
+local function applySensorSnapshot(snapshot)
+    if type(snapshot) ~= "table" or not snapshot.plate then return end
+    currentSensor = snapshot
+
+    if HUD.useNui then
+        SendNUIMessage({
+            type = "FUEL_SENSOR_UPDATE",
+            payload = snapshot,
+        })
+    end
+end
+
+-- 1. Receive periodic fuel burn snapshots from server/fuel.lua
+RegisterNetEvent("rp_economy:fuelSync", function(snapshot)
+    applySensorSnapshot(snapshot)
+end)
+
+-- 2. Receive immediate sensor updates after refueling at a vendor
+RegisterNetEvent("rp_economy:refuelResult", function(ok, result)
+    if ok and type(result) == "table" and result.sensor then
+        applySensorSnapshot(result.sensor)
+    elseif not ok then
+        -- Surface server rejection code (e.g., INSUFFICIENT_FUNDS, OUT_OF_RANGE)
+        print(("[Fuel UI] Refuel rejected: %s"):format(tostring(result)))
+    end
+end)
+
+-- 3. Native HUD render loop (sleeps when on foot to keep client resmon near 0.00ms)
+CreateThread(function()
+    while true do
+        local ped = PlayerPedId()
+        local veh = GetVehiclePedIsIn(ped, false)
+
+        if veh ~= 0 and currentSensor then
+            local vehPlate = normalizePlate(GetVehicleNumberPlateText(veh))
+
+            if vehPlate == currentSensor.plate then
+                local pct = math.max(0.0, math.min(100.0, currentSensor.pct or 0.0))
+                local status = currentSensor.status or "OK"
+                local col = HUD.colors[status] or HUD.colors.OK
+
+                -- Background bar
+                DrawRect(HUD.x, HUD.y, HUD.width + 0.004, HUD.height + 0.004, 15, 15, 18, 200)
+
+                -- Filled fuel bar (left-aligned inside the background track)
+                local fillWidth = HUD.width * (pct / 100.0)
+                if fillWidth > 0 then
+                    local fillCenterX = (HUD.x - (HUD.width / 2.0)) + (fillWidth / 2.0)
+                    DrawRect(fillCenterX, HUD.y, fillWidth, HUD.height, col.r, col.g, col.b, col.a)
+                end
+
+                -- Percentage & liter readout above the bar
+                local label = ("FUEL  %.1f%%  (%.1fL)"):format(pct, currentSensor.liters or 0.0)
+                drawText(label, HUD.x - (HUD.width / 2.0), HUD.y - 0.026, 0.30, 240, 240, 240, 235)
+
+                -- Dashboard warning banner for LOW, CRITICAL, and EMPTY states
+                if status == "LOW" then
+                    drawText("LOW FUEL", HUD.x - (HUD.width / 2.0), HUD.y - 0.046, 0.32, col.r, col.g, col.b, 240)
+                elseif status == "CRITICAL" or status == "EMPTY" then
+                    -- Blink warning every 400ms to grab driver attention
+                    local blinkOn = (math.floor(GetGameTimer() / 400) % 2) == 0
+                    if blinkOn then
+                        local warnText = (status == "EMPTY") and "OUT OF FUEL" or "CRITICAL FUEL"
+                        drawText(warnText, HUD.x - (HUD.width / 2.0), HUD.y - 0.046, 0.34, col.r, col.g, col.b, 255)
+                    end
+                end
+
+                Wait(0)
+            else
+                -- Player switched vehicles; wait for the new plate's snapshot
+                Wait(250)
+            end
+        else
+            -- Player is on foot; clear stale NUI state once if needed
+            if currentSensor and HUD.useNui then
+                SendNUIMessage({ type = "FUEL_SENSOR_HIDE" })
+            end
+            currentSensor = nil
+            Wait(500)
+        end
+    end
+end)
