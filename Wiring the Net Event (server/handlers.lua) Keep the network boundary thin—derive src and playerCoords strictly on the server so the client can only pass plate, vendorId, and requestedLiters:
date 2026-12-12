@@ -1,0 +1,15 @@
+RegisterNetEvent("rp_economy:refuelVehicle", function(plate, vendorId, requestedLiters)
+    local src = source
+    local ped = GetPlayerPed(src)
+    local coords = GetEntityCoords(ped)
+
+    local ok, result = Fuel.refuelAtVendor(
+        src,
+        plate,
+        vendorId,
+        tonumber(requestedLiters),
+        { x = coords.x, y = coords.y, z = coords.z }
+    )
+
+    TriggerClientEvent("rp_economy:refuelResult", src, ok, result)
+end)
