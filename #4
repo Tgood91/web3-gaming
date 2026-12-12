@@ -1,0 +1,153 @@
+local function freeze(tbl, seen)
+    seen = seen or {}
+    if seen[tbl] then
+        return seen[tbl]
+    end
+
+    local proxy = {}
+    seen[tbl] = proxy
+
+    for k, v in pairs(tbl) do
+        if type(v) == "table" then
+            tbl[k] = freeze(v, seen)
+        end
+    end
+
+    return setmetatable(proxy, {
+        __index = tbl,
+        __newindex = function()
+            error("Attempted to modify frozen Config table", 2)
+        end,
+        __pairs = function()
+            return pairs(tbl)
+        end,
+        __len = function()
+            return #tbl
+        end,
+        __metatable = false,
+    })
+end
+
+Config = freeze({
+    -- Global economy & anti-spam guardrails
+    MaxTransferAmount = 100000,
+    ActionCooldownMs = 750,
+    MaxInteractDistance = 3.5,
+
+    -- Consumables & utility items
+    Items = {
+        medkit = { label = "Medkit", price = 250, maxStack = 5 },
+        repair_kit = { label = "Repair Kit", price = 400, maxStack = 3 },
+        jerrycan = { label = "Gas Can (20L)", price = 120, maxStack = 2, fuelLiters = 20.0 },
+    },
+
+    -- Ammunition packs (referenced by Weapons[id].ammoType)
+    Ammo = {
+        ammo_9mm = { label = "9mm Rounds", price = 45, packSize = 24, maxStack = 240 },
+        ammo_556 = { label = "5.56mm Rounds", price = 90, packSize = 30, maxStack = 300 },
+        ammo_12g = { label = "12-Gauge Shells", price = 65, packSize = 12, maxStack = 120 },
+    },
+
+    -- Weapons (server validates ammoType and clip bounds)
+    Weapons = {
+        weapon_pistol = {
+            label = "9mm Pistol",
+            price = 1800,
+            ammoType = "ammo_9mm",
+            clipSize = 12,
+            maxCarry = 1,
+        },
+        weapon_carbinerifle = {
+            label = "Carbine Rifle",
+            price = 6500,
+            ammoType = "ammo_556",
+            clipSize = 30,
+            maxCarry = 1,
+        },
+        weapon_pumpshotgun = {
+            label = "Pump Shotgun",
+            price = 3800,
+            ammoType = "ammo_12g",
+            clipSize = 8,
+            maxCarry = 1,
+        },
+    },
+
+    -- Vehicles (tank capacity & burn rates drive the gas sensor)
+    Vehicles = {
+        sultan = {
+            label = "Karin Sultan",
+            price = 28000,
+            fuelCapacityLiters = 55.0,
+            burnRatePerSec = 0.045,  -- Liters/sec at cruising speed
+            idleBurnPerSec = 0.005,  -- Liters/sec while idling
+            trunkSlots = 15,
+        },
+        comet2 = {
+            label = "Pfister Comet",
+            price = 85000,
+            fuelCapacityLiters = 65.0,
+            burnRatePerSec = 0.065,
+            idleBurnPerSec = 0.008,
+            trunkSlots = 8,
+        },
+        bati = {
+            label = "Pegassi Bati 801",
+            price = 15000,
+            fuelCapacityLiters = 18.0,
+            burnRatePerSec = 0.025,
+            idleBurnPerSec = 0.003,
+            trunkSlots = 2,
+        },
+    },
+
+    -- Vehicle & world sensor thresholds
+    Sensors = {
+        Gas = {
+            minLiters = 0.0,
+            defaultSpawnPct = 85.0,     -- New/spawned vehicles start at 85% tank
+            lowWarningPct = 20.0,       -- Triggers yellow dashboard warning
+            criticalWarningPct = 10.0,  -- Triggers red warning / sputtering
+            syncIntervalMs = 2000,      -- Server-authoritative fuel sync cadence
+            pricePerLiter = 3,          -- Canonical gas station price
+            refuelLitersPerSec = 4.0,   -- Pump fill rate
+        },
+    },
+
+    -- Vendors (server checks player distance to coords & verifies stock membership)
+    Vendors = {
+        pillbox_med = {
+            label = "Pillbox Medical Supply",
+            category = "items",
+            coords = { x = 308.2, y = -595.4, z = 43.3 },
+            interactRadius = 2.5,
+            stock = { "medkit" },
+        },
+        ammunation_central = {
+            label = "Ammu-Nation Central",
+            category = "weapons",
+            coords = { x = 22.1, y = -1107.2, z = 29.8 },
+            interactRadius = 2.5,
+            stock = {
+                "weapon_pistol",
+                "weapon_pumpshotgun",
+                "ammo_9mm",
+                "ammo_12g",
+            },
+        },
+        motorsport_dealer = {
+            label = "Motorsport Dealership",
+            category = "vehicles",
+            coords = { x = -33.7, y = -1102.0, z = 26.4 },
+            interactRadius = 3.5,
+            stock = { "sultan", "comet2", "bati" },
+        },
+        gas_station_01 = {
+            label = "LTD Gasoline #1",
+            category = "fuel",
+            coords = { x = -48.5, y = -1757.5, z = 29.4 },
+            interactRadius = 5.0,
+            stock = { "jerrycan", "repair_kit" },
+        },
+    },
+})
