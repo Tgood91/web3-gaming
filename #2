@@ -1,0 +1,181 @@
+/**
+ * Zero-framework EIP-6963 Multi-Wallet Discovery & EIP-1193 Connection Manager.
+ * Works natively in any modern browser via <script type="module">.
+ */
+
+// Stores discovered wallets keyed by their EIP-6963 session UUID
+const discoveredWallets = new Map();
+
+// Tracks the currently connected wallet and its bound event listeners
+let activeConnection = null;
+let boundHandlers = {
+  provider: null,
+  onAccountsChanged: null,
+  onChainChanged: null,
+};
+
+/**
+ * Starts EIP-6963 wallet discovery.
+ * @param {(wallets: Array<{ info: object, provider: object }>) => void} onUpdate
+ *        Callback fired whenever a new wallet announces itself.
+ * @returns {() => void} Cleanup function to remove the window listener.
+ */
+export function initWalletDiscovery(onUpdate) {
+  function handleAnnounce(event) {
+    const detail = event?.detail;
+    if (!detail?.info?.uuid || !detail?.provider) return;
+
+    // Store or refresh the provider entry by its unique session UUID
+    discoveredWallets.set(detail.info.uuid, {
+      info: detail.info,       // { uuid, name, icon, rdns }
+      provider: detail.provider, // EIP-1193 provider object
+    });
+
+    if (typeof onUpdate === "function") {
+      onUpdate(getDiscoveredWallets());
+    }
+  }
+
+  // 1. Register the listener BEFORE dispatching the request event
+  window.addEventListener("eip6963:announceProvider", handleAnnounce);
+
+  // 2. Ask all installed EIP-6963 wallets to announce themselves
+  window.dispatchEvent(new Event("eip6963:requestProvider"));
+
+  // 3. Optional fallback: expose legacy window.ethereum if no EIP-6963 wallets announce
+  setTimeout(() => {
+    if (discoveredWallets.size === 0 && window.ethereum) {
+      discoveredWallets.set("legacy-injected", {
+        info: {
+          uuid: "legacy-injected",
+          name: "Browser Wallet",
+          icon: "",
+          rdns: "legacy.window.ethereum",
+        },
+        provider: window.ethereum,
+      });
+
+      if (typeof onUpdate === "function") {
+        onUpdate(getDiscoveredWallets());
+      }
+    }
+  }, 200);
+
+  return () => {
+    window.removeEventListener("eip6963:announceProvider", handleAnnounce);
+  };
+}
+
+/**
+ * Returns a snapshot array of all discovered wallets.
+ */
+export function getDiscoveredWallets() {
+  return Array.from(discoveredWallets.values());
+}
+
+/**
+ * Returns the current active wallet connection, or null if disconnected.
+ */
+export function getActiveConnection() {
+  return activeConnection;
+}
+
+/**
+ * Connects to a specific discovered wallet by its EIP-6963 UUID.
+ * @param {string} uuid - The wallet's info.uuid from discovery.
+ * @param {object} [callbacks]
+ * @param {(address: string | null) => void} [callbacks.onAccountsChanged]
+ * @param {(chainIdHex: string) => void} [callbacks.onChainChanged]
+ * @returns {Promise<{ info: object, provider: object, address: string, chainId: string }>}
+ */
+export async function connectWallet(uuid, callbacks = {}) {
+  const wallet = discoveredWallets.get(uuid);
+  if (!wallet) {
+    throw new Error(`Wallet with UUID "${uuid}" not found.`);
+  }
+
+  const { info, provider } = wallet;
+
+  // Clean up listeners from any previously connected wallet
+  cleanupProviderListeners();
+
+  // Prompt the user to connect and read their active chain ID
+  const accounts = await provider.request({ method: "eth_requestAccounts" });
+  if (!accounts || accounts.length === 0) {
+    throw new Error("No accounts returned by wallet.");
+  }
+
+  const chainId = await provider.request({ method: "eth_chainId" });
+
+  activeConnection = {
+    info,
+    provider,
+    address: accounts[0],
+    chainId, // Hex string, e.g. "0x2105" for Base mainnet
+  };
+
+  // Bind EIP-1193 lifecycle events
+  const handleAccountsChanged = (newAccounts) => {
+    if (!newAccounts || newAccounts.length === 0) {
+      disconnectWallet();
+      callbacks.onAccountsChanged?.(null);
+      return;
+    }
+    activeConnection.address = newAccounts[0];
+    callbacks.onAccountsChanged?.(newAccounts[0]);
+  };
+
+  const handleChainChanged = (newChainId) => {
+    if (activeConnection) {
+      activeConnection.chainId = newChainId;
+    }
+    callbacks.onChainChanged?.(newChainId);
+  };
+
+  if (typeof provider.on === "function") {
+    provider.on("accountsChanged", handleAccountsChanged);
+    provider.on("chainChanged", handleChainChanged);
+    boundHandlers = {
+      provider,
+      onAccountsChanged: handleAccountsChanged,
+      onChainChanged: handleChainChanged,
+    };
+  }
+
+  return activeConnection;
+}
+
+/**
+ * Requests the active wallet to switch to a target chain.
+ * @param {string} targetChainIdHex - Hex chain ID (e.g. "0x2105" for Base, "0x14a34" for Base Sepolia).
+ */
+export async function switchChain(targetChainIdHex) {
+  if (!activeConnection?.provider) {
+    throw new Error("No wallet connected.");
+  }
+
+  await activeConnection.provider.request({
+    method: "wallet_switchEthereumChain",
+    params: [{ chainId: targetChainIdHex }],
+  });
+}
+
+/**
+ * Clears local connection state and unbinds provider event listeners.
+ */
+export function disconnectWallet() {
+  cleanupProviderListeners();
+  activeConnection = null;
+}
+
+/**
+ * Internal helper to safely detach EIP-1193 event listeners.
+ */
+function cleanupProviderListeners() {
+  const { provider, onAccountsChanged, onChainChanged } = boundHandlers;
+  if (provider && typeof provider.removeListener === "function") {
+    if (onAccountsChanged) provider.removeListener("accountsChanged", onAccountsChanged);
+    if (onChainChanged) provider.removeListener("chainChanged", onChainChanged);
+  }
+  boundHandlers = { provider: null, onAccountsChanged: null, onChainChanged: null };
+}
