@@ -1,0 +1,26 @@
+swap-starter/
+├── .env.example                 # RPC URLs, deployer key placeholder, explorer API key
+├── .gitignore                   # Ignores .env, contracts/out, contracts/cache
+├── Makefile                     # One-command build, test, ABI export, and local static server
+│
+├── contracts/                   # Foundry workspace
+│   ├── foundry.toml             # Compiler version (0.8.x), optimizer, remappings
+│   ├── lib/                     # OpenZeppelin Contracts + forge-std (git submodules)
+│   ├── src/
+│   │   ├── interfaces/
+│   │   │   └── ISwapRouter.sol  # External function signatures and custom errors
+│   │   └── SwapRouter.sol       # Core swap logic (Ownable2Step, ReentrancyGuard, SafeERC20)
+│   ├── test/
+│   │   └── SwapRouter.t.sol     # Unit tests, fuzz tests (slippage/amounts), reentrancy mocks
+│   └── script/
+│       └── Deploy.s.sol         # Deterministic deployment script for L2 testnets/mainnets
+│
+└── frontend/                    # Zero-framework vanilla JS (native ES modules)
+    ├── index.html               # Minimal swap UI + wallet selector modal
+    ├── styles.css               # Lightweight layout styling
+    └── js/
+        ├── config.js            # Chain IDs, contract addresses, slippage bounds (10–100 bps)
+        ├── abi.js               # Minimal ABI array extracted from contracts/out/
+        ├── wallets.js           # EIP-6963 discovery (eip6963:announceProvider / requestProvider)
+        ├── simulate.js          # Pre-trade eth_call simulation gate before wallet signing
+        └── app.js               # UI state, quote calculation, and eth_sendTransaction wiring
