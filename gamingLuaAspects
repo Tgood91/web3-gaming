@@ -1,0 +1,15 @@
+rp_economy_core/
+├── fxmanifest.lua             # Load order: shared -> server / client (strictly scoped)
+│
+├── shared/                    # Loaded by both client & server (pure logic, zero secrets)
+│   ├── config.lua             # Frozen tuning constants, item registry, rate limits, bounds
+│   └── validate.lua           # Pure pre-flight & server checks (types, ranges, cooldowns)
+│
+├── server/                    # Authoritative source of truth (never exposed to clients)
+│   ├── state.lua              # In-memory player ledger + per-player transaction locks
+│   ├── persistence.lua        # Isolated DB/file adapter (swappable SQL / JSON storage)
+│   └── handlers.lua           # Net event endpoints enforcing CEI + rate-limit gates
+│
+└── client/                    # Untrusted presentation & input layer
+    ├── bridge.lua             # Fires server events & listens for state-sync snapshots
+    └── ui.lua                 # HUD / NUI updates (read-only mirror of server state)
