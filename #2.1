@@ -1,0 +1,35 @@
+import { initWalletDiscovery, connectWallet, switchChain } from "./wallets.js";
+
+const walletListEl = document.getElementById("wallet-list");
+const statusEl = document.getElementById("wallet-status");
+
+// Render a button for every wallet discovered via EIP-6963
+initWalletDiscovery((wallets) => {
+  walletListEl.innerHTML = "";
+
+  for (const { info } of wallets) {
+    const btn = document.createElement("button");
+    btn.className = "wallet-btn";
+    btn.innerHTML = info.icon
+      ? `<img src="${info.icon}" alt="" width="20" height="20" /> ${info.name}`
+      : info.name;
+
+    btn.addEventListener("click", async () => {
+      try {
+        const conn = await connectWallet(info.uuid, {
+          onAccountsChanged: (addr) => {
+            statusEl.textContent = addr ? `Connected: ${addr}` : "Disconnected";
+          },
+          onChainChanged: (chainId) => {
+            console.log("Switched to chain:", chainId);
+          },
+        });
+        statusEl.textContent = `Connected: ${conn.address} (${conn.info.name})`;
+      } catch (err) {
+        statusEl.textContent = `Connection failed: ${err.message}`;
+      }
+    });
+
+    walletListEl.appendChild(btn);
+  }
+});
