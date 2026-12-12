@@ -1,0 +1,184 @@
+-- Assumes `Config` (shared/config.lua) and `State` (server/state.lua) are loaded.
+
+Fuel = {}
+
+-- In-memory authoritative fuel ledger keyed by normalized plate string
+-- tanks[plate] = { modelId = "sultan", liters = 46.75, lastTickMs = 0 }
+local tanks = {}
+
+--- Normalizes vehicle plates so " ABC 123 " and "abc123" map to the same tank.
+local function normalizePlate(plate)
+    if type(plate) ~= "string" then return nil end
+    local cleaned = plate:gsub("%s+", ""):upper()
+    return (#cleaned > 0) and cleaned or nil
+end
+
+--- Squared 3D Euclidean distance check (avoids sqrt overhead).
+local function isWithinRadius(posA, posB, radius)
+    if type(posA) ~= "table" or type(posB) ~= "table" then return false end
+    local dx = (posA.x or 0) - posB.x
+    local dy = (posA.y or 0) - posB.y
+    local dz = (posA.z or 0) - posB.z
+    return (dx * dx + dy * dy + dz * dz) <= (radius * radius)
+end
+
+--- Clamps a number between minVal and maxVal.
+local function clamp(val, minVal, maxVal)
+    if val < minVal then return minVal end
+    if val > maxVal then return maxVal end
+    return val
+end
+
+--- Registers a vehicle tank on spawn using Config.Sensors.Gas.defaultSpawnPct.
+--- @param plate string
+--- @param modelId string Key from Config.Vehicles (e.g., "sultan")
+--- @return boolean, table|string
+function Fuel.initVehicle(plate, modelId)
+    local key = normalizePlate(plate)
+    local vehCfg = Config.Vehicles[modelId]
+    if not key then return false, "INVALID_PLATE" end
+    if not vehCfg then return false, "UNKNOWN_VEHICLE_MODEL" end
+
+    if not tanks[key] then
+        local startLiters = vehCfg.fuelCapacityLiters * (Config.Sensors.Gas.defaultSpawnPct / 100.0)
+        tanks[key] = {
+            modelId = modelId,
+            liters = clamp(startLiters, Config.Sensors.Gas.minLiters, vehCfg.fuelCapacityLiters),
+            lastTickMs = GetGameTimer and GetGameTimer() or math.floor(os.clock() * 1000),
+        }
+    end
+
+    return true, Fuel.getSensorState(key)
+end
+
+--- Computes the read-only gas sensor snapshot for HUD/client sync.
+--- @param plate string
+--- @return table|nil
+function Fuel.getSensorState(plate)
+    local key = normalizePlate(plate)
+    local tank = key and tanks[key]
+    if not tank then return nil end
+
+    local vehCfg = Config.Vehicles[tank.modelId]
+    local gasCfg = Config.Sensors.Gas
+    local capacity = vehCfg.fuelCapacityLiters
+    local pct = (tank.liters / capacity) * 100.0
+
+    local status = "OK"
+    if tank.liters <= gasCfg.minLiters then
+        status = "EMPTY"
+    elseif pct <= gasCfg.criticalWarningPct then
+        status = "CRITICAL"
+    elseif pct <= gasCfg.lowWarningPct then
+        status = "LOW"
+    end
+
+    return {
+        plate = key,
+        modelId = tank.modelId,
+        liters = math.floor(tank.liters * 100) / 100, -- 2 decimal precision
+        capacity = capacity,
+        pct = math.floor(pct * 10) / 10,             -- 1 decimal precision
+        status = status,                             -- "OK" | "LOW" | "CRITICAL" | "EMPTY"
+    }
+end
+
+--- Deducts fuel authoritatively based on elapsed server time and movement state.
+--- @param plate string
+--- @param isMoving boolean True if driving, false if idling
+--- @param dtSeconds number|nil Optional delta override for headless testing
+--- @return boolean, table|string
+function Fuel.consume(plate, isMoving, dtSeconds)
+    local key = normalizePlate(plate)
+    local tank = key and tanks[key]
+    if not tank then return false, "TANK_NOT_FOUND" end
+
+    local nowMs = GetGameTimer and GetGameTimer() or math.floor(os.clock() * 1000)
+    local elapsedSec = dtSeconds or ((nowMs - tank.lastTickMs) / 1000.0)
+
+    -- Guard against negative or zero time deltas
+    if elapsedSec <= 0 then
+        return true, Fuel.getSensorState(key)
+    end
+
+    -- Cap max single-tick burn (e.g., 10s) to prevent server hiccups from draining a tank
+    elapsedSec = clamp(elapsedSec, 0, 10.0)
+
+    local vehCfg = Config.Vehicles[tank.modelId]
+    local rate = isMoving and vehCfg.burnRatePerSec or vehCfg.idleBurnPerSec
+    local burned = rate * elapsedSec
+
+    tank.liters = clamp(tank.liters - burned, Config.Sensors.Gas.minLiters, vehCfg.fuelCapacityLiters)
+    tank.lastTickMs = nowMs
+
+    return true, Fuel.getSensorState(key)
+end
+
+--- Dupe-proof refueling at a configured "fuel" vendor using State.withLock + CEI.
+--- @param src number Server player ID (derived strictly from `source`)
+--- @param plate string
+--- @param vendorId string Key from Config.Vendors (e.g., "gas_station_01")
+--- @param requestedLiters number Positive number of liters to pump
+--- @param playerCoords table { x, y, z } fetched server-side (never trusted from client)
+--- @return boolean, table|string
+function Fuel.refuelAtVendor(src, plate, vendorId, requestedLiters, playerCoords)
+    return State.withLock(src, function()
+        -- 1. CHECKS: Validate player, vendor, distance, tank, and bounds
+        local player = State.players[src]
+        if not player then return false, "PLAYER_NOT_LOADED" end
+
+        local vendor = Config.Vendors[vendorId]
+        if not vendor or vendor.category ~= "fuel" then
+            return false, "INVALID_FUEL_VENDOR"
+        end
+
+        if not isWithinRadius(playerCoords, vendor.coords, vendor.interactRadius) then
+            return false, "OUT_OF_RANGE"
+        end
+
+        local key = normalizePlate(plate)
+        local tank = key and tanks[key]
+        if not tank then return false, "TANK_NOT_FOUND" end
+
+        if type(requestedLiters) ~= "number" or requestedLiters <= 0 then
+            return false, "INVALID_LITERS"
+        end
+
+        local vehCfg = Config.Vehicles[tank.modelId]
+        local missingLiters = vehCfg.fuelCapacityLiters - tank.liters
+        if missingLiters <= 0.01 then
+            return false, "TANK_ALREADY_FULL"
+        end
+
+        -- Cap fill amount to actual empty space in the tank
+        local actualLiters = math.min(requestedLiters, missingLiters)
+        local totalCost = math.ceil(actualLiters * Config.Sensors.Gas.pricePerLiter)
+
+        if (player.cash or 0) < totalCost then
+            return false, "INSUFFICIENT_FUNDS"
+        end
+
+        -- 2. EFFECTS: Mutate cash and tank state BEFORE any external sync/events
+        player.cash = player.cash - totalCost
+        tank.liters = clamp(tank.liters + actualLiters, Config.Sensors.Gas.minLiters, vehCfg.fuelCapacityLiters)
+        tank.lastTickMs = GetGameTimer and GetGameTimer() or math.floor(os.clock() * 1000)
+
+        local snapshot = Fuel.getSensorState(key)
+
+        -- 3. INTERACTIONS: Return receipt for handler to sync to client / persistence
+        return true, {
+            charged = totalCost,
+            litersAdded = math.floor(actualLiters * 100) / 100,
+            newCash = player.cash,
+            sensor = snapshot,
+        }
+    end)
+end
+
+--- Removes a tank from memory when a vehicle is despawned/stored.
+function Fuel.removeVehicle(plate)
+    local key = normalizePlate(plate)
+    if key then
+        tanks[key] = nil
+    end
+end
