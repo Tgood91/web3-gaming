@@ -1,0 +1,172 @@
+/**
+ * Zero-framework Chain Configuration & Trading Guardrails.
+ * Supports Base, Monad, and Optimism with EIP-3085 wallet_addEthereumChain formatting
+ * and strict 10–100 bps (0.1%–1.0%) slippage bounds.
+ */
+
+export const SLIPPAGE_CONFIG = Object.freeze({
+  MIN_BPS: 10,            // 0.10% minimum slippage tolerance
+  MAX_BPS: 100,           // 1.00% maximum slippage tolerance
+  DEFAULT_BPS: 50,        // 0.50% default UI setting
+  BPS_DENOMINATOR: 10000, // 100% = 10,000 basis points
+});
+
+export const DEFAULT_DEADLINE_SECONDS = 300; // 5-minute transaction deadline
+
+/**
+ * Supported chains keyed by canonical lowercase hex chainId (no leading zeros).
+ */
+export const CHAINS = Object.freeze({
+  "0x2105": Object.freeze({
+    chainId: "0x2105",
+    chainIdDecimal: 8453,
+    chainName: "Base",
+    nativeCurrency: Object.freeze({
+      name: "Ether",
+      symbol: "ETH",
+      decimals: 18,
+    }),
+    rpcUrls: Object.freeze(["https://mainnet.base.org"]),
+    blockExplorerUrls: Object.freeze(["https://base.blockscout.com"]),
+    contracts: Object.freeze({
+      // Replace with your deployed SwapRouter address on Base
+      swapRouter: "0x0000000000000000000000000000000000000000",
+      wrappedNative: "0x4200000000000000000000000000000000000006", // WETH
+    }),
+  }),
+
+  "0x8f": Object.freeze({
+    chainId: "0x8f",
+    chainIdDecimal: 143,
+    chainName: "Monad Mainnet",
+    nativeCurrency: Object.freeze({
+      name: "Monad",
+      symbol: "MON",
+      decimals: 18,
+    }),
+    rpcUrls: Object.freeze([
+      "https://rpc.monad.xyz",
+      "https://rpc1.monad.xyz",
+    ]),
+    blockExplorerUrls: Object.freeze(["https://monadvision.com"]),
+    contracts: Object.freeze({
+      // Replace with your deployed SwapRouter address on Monad
+      swapRouter: "0x0000000000000000000000000000000000000000",
+      wrappedNative: "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A", // WMON
+    }),
+  }),
+
+  "0xa": Object.freeze({
+    chainId: "0xa",
+    chainIdDecimal: 10,
+    chainName: "OP Mainnet",
+    nativeCurrency: Object.freeze({
+      name: "Ether",
+      symbol: "ETH",
+      decimals: 18,
+    }),
+    rpcUrls: Object.freeze(["https://mainnet.optimism.io"]),
+    blockExplorerUrls: Object.freeze(["https://optimism.blockscout.com"]),
+    contracts: Object.freeze({
+      // Replace with your deployed SwapRouter address on Optimism
+      swapRouter: "0x0000000000000000000000000000000000000000",
+      wrappedNative: "0x4200000000000000000000000000000000000006", // WETH
+    }),
+  }),
+});
+
+export const DEFAULT_CHAIN_ID = "0x2105"; // Base
+
+/**
+ * Normalizes any hex or decimal chain ID into canonical lowercase hex (e.g., "0x0A" -> "0xa").
+ * @param {string | number} chainId
+ * @returns {string}
+ */
+export function normalizeChainId(chainId) {
+  const numeric = typeof chainId === "number" ? chainId : Number.parseInt(String(chainId), 16);
+  if (!Number.isInteger(numeric) || numeric <= 0) {
+    throw new Error(`Invalid chain ID: ${chainId}`);
+  }
+  return `0x${numeric.toString(16)}`;
+}
+
+/**
+ * Retrieves the full chain config for a supported network, or null if unsupported.
+ * @param {string | number} chainId
+ */
+export function getChainConfig(chainId) {
+  try {
+    return CHAINS[normalizeChainId(chainId)] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns a strict EIP-3085 parameter object for wallet_addEthereumChain.
+ * Strips app-specific fields (contracts, chainIdDecimal) that strict wallets reject.
+ * @param {string | number} chainId
+ */
+export function toAddEthereumChainParams(chainId) {
+  const cfg = getChainConfig(chainId);
+  if (!cfg) {
+    throw new Error(`Unsupported chain ID: ${chainId}`);
+  }
+
+  return {
+    chainId: cfg.chainId,
+    chainName: cfg.chainName,
+    nativeCurrency: { ...cfg.nativeCurrency },
+    rpcUrls: [...cfg.rpcUrls],
+    blockExplorerUrls: [...cfg.blockExplorerUrls],
+  };
+}
+
+/**
+ * Validates that a slippage value is an integer strictly within 10–100 bps.
+ * @param {number} slippageBps
+ * @returns {number}
+ */
+export function validateSlippageBps(slippageBps) {
+  const bps = Number(slippageBps);
+  if (!Number.isInteger(bps)) {
+    throw new Error("Slippage must be a whole number of basis points.");
+  }
+  if (bps < SLIPPAGE_CONFIG.MIN_BPS || bps > SLIPPAGE_CONFIG.MAX_BPS) {
+    throw new Error(
+      `Slippage must be between ${SLIPPAGE_CONFIG.MIN_BPS} and ${SLIPPAGE_CONFIG.MAX_BPS} bps (0.1%–1.0%).`
+    );
+  }
+  return bps;
+}
+
+/**
+ * Calculates minimum acceptable output amount using BigInt (multiply before divide).
+ * Matches Solidity uint256 math with zero floating-point rounding drift.
+ * @param {bigint | string} expectedAmountOut - Raw token units (wei).
+ * @param {number} [slippageBps=SLIPPAGE_CONFIG.DEFAULT_BPS]
+ * @returns {bigint}
+ */
+export function calculateMinAmountOut(
+  expectedAmountOut,
+  slippageBps = SLIPPAGE_CONFIG.DEFAULT_BPS
+) {
+  const validBps = validateSlippageBps(slippageBps);
+  const amount = BigInt(expectedAmountOut);
+
+  if (amount <= 0n) {
+    throw new Error("Expected output amount must be greater than zero.");
+  }
+
+  const denominator = BigInt(SLIPPAGE_CONFIG.BPS_DENOMINATOR);
+  return (amount * (denominator - BigInt(validBps))) / denominator;
+}
+
+/**
+ * Computes a Unix timestamp deadline for swap transactions.
+ * @param {number} [secondsFromNow=DEFAULT_DEADLINE_SECONDS]
+ * @returns {bigint}
+ */
+export function getSwapDeadline(secondsFromNow = DEFAULT_DEADLINE_SECONDS) {
+  return BigInt(Math.floor(Date.now() / 1000) + secondsFromNow);
+}
