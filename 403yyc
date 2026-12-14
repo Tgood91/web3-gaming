@@ -1,0 +1,818 @@
+local CalgaryWorld = {}
+​-- ============================================================================
+-- 1. Geospatial Constants & Configuration
+-- ============================================================================
+​CalgaryWorld.Config = {
+ORIGIN_LON = -114.0625,       -- Centre Street N/S divider
+ORIGIN_LAT = 51.0501,         -- Centre Avenue / Bow River E/W divider
+BASE_ELEV = 1045.0,           -- Downtown Calgary baseline (meters ASL)
+METERS_PER_DEG_LAT = 111320.0,
+METERS_PER_DEG_LON = 111320.0 * math.cos((51.0501 * math.pi) / 180.0),
+SCENE_SCALE = 0.01,           -- 1 scene unit = 100 meters
+VERTICAL_EXAGGERATION = 2.5,  -- Default vertical scale for 3D engines
+TERRAIN_GRID_SIZE = 44,       -- 44x44 vertices per quadrant (matching 3D viewer)
+}
+​CalgaryWorld.QUADRANTS = { "NW", "NE", "SW", "SE" }
+​CalgaryWorld.QUADRANT_BBOXES = {
+NW = { minLon = -114.28, minLat = 51.0501, maxLon = -114.0625, maxLat = 51.20 },
+NE = { minLon = -114.0625, minLat = 51.0501, maxLon = -113.88, maxLat = 51.20 },
+SW = { minLon = -114.28, minLat = 50.86,   maxLon = -114.0625, maxLat = 51.0501 },
+SE = { minLon = -114.0625, minLat = 50.86,   maxLon = -113.88, maxLat = 51.0501 },
+}
+​-- ============================================================================
+-- 2. Math & Geospatial Utilities
+-- ============================================================================
+​local function round(val, decimals)
+local mult = 10 ^ (decimals or 2)
+return math.floor(val * mult + 0.5) / mult
+end
+​local function clamp(val, minVal, maxVal)
+if val < minVal then return minVal end
+if val > maxVal then return maxVal end
+return val
+end
+​local function hypot(dx, dy)
+return math.sqrt(dx * dx + dy * dy)
+end
+​-- Deterministic pseudo-random generator (matches JS seedRand in 3D viewer)
+local function seedRand(s)
+local x = math.sin(s * 127.1) * 43758.5453
+return x - math.floor(x)
+end
+​-- Convert [lon, lat] to Three.js / Y-up right-handed scene units
+function CalgaryWorld.lonLatToXZ(lon, lat)
+local cfg = CalgaryWorld.Config
+local x = (lon - cfg.ORIGIN_LON) * cfg.METERS_PER_DEG_LON * cfg.SCENE_SCALE
+local z = -(lat - cfg.ORIGIN_LAT) * cfg.METERS_PER_DEG_LAT * cfg.SCENE_SCALE
+return round(x, 4), round(z, 4)
+end
+​-- Convert [lon, lat, elevMeters] to true local meters [eastX, upY, southZ]
+function CalgaryWorld.projectToLocalMeters(lon, lat, elevMeters, exaggeration)
+local cfg = CalgaryWorld.Config
+local exag = exaggeration or 1.0
+local eastX = (lon - cfg.ORIGIN_LON) * cfg.METERS_PER_DEG_LON
+local upY = (elevMeters - cfg.BASE_ELEV) * exag
+local southZ = -(lat - cfg.ORIGIN_LAT) * cfg.METERS_PER_DEG_LAT
+return {
+x = round(eastX, 2),
+y = round(upY, 2),
+z = round(southZ, 2),
+}
+end
+​-- Convert elevation (meters ASL) to scaled scene Y
+function CalgaryWorld.elevToY(elevMeters, exaggeration)
+local cfg = CalgaryWorld.Config
+local exag = exaggeration or cfg.VERTICAL_EXAGGERATION
+return round((elevMeters - cfg.BASE_ELEV) * cfg.SCENE_SCALE * exag, 4)
+end
+​-- Classify any coordinate into NW, NE, SW, or SE
+function CalgaryWorld.inferQuadrant(lon, lat)
+local cfg = CalgaryWorld.Config
+local isN = lat >= cfg.ORIGIN_LAT
+local isW = lon <= cfg.ORIGIN_LON
+if isN and isW then return "NW" end
+if isN and not isW then return "NE" end
+if not isN and isW then return "SW" end
+return "SE"
+end
+​-- Haversine surface distance in meters between two WGS84 points
+function CalgaryWorld.haversineMeters(lon1, lat1, lon2, lat2)
+local R = 6371000.0
+local toRad = math.pi / 180.0
+local dLat = (lat2 - lat1) * toRad
+local dLon = (lon2 - lon1) * toRad
+local rLat1 = lat1 * toRad
+local rLat2 = lat2 * toRad
+local sinLat = math.sin(dLat * 0.5)
+local sinLon = math.sin(dLon * 0.5)
+local h = sinLat * sinLat + math.cos(rLat1) * math.cos(rLat2) * sinLon * sinLon
+return 2.0 * R * math.asin(math.sqrt(clamp(h, 0.0, 1.0)))
+end
+​-- ============================================================================
+-- 3. Foothills, Rivers & Valley Topography Engine
+-- ============================================================================
+​CalgaryWorld.RIVER_POLYLINES = {
+bow_river = {
+name = "Bow River",
+widthMeters = 180.0,
+points = {
+{ -114.28,  51.115 }, { -114.23,  51.095 }, { -114.18,  51.088 },
+{ -114.14,  51.070 }, { -114.10,  51.055 }, { -114.062, 51.052 },
+{ -114.035, 51.045 }, { -114.015, 51.020 }, { -114.005, 50.985 },
+{ -114.010, 50.945 }, { -113.995, 50.910 }, { -113.955, 50.865 },
+},
+},
+elbow_river = {
+name = "Elbow River",
+widthMeters = 110.0,
+points = {
+{ -114.25,  50.985 }, { -114.18,  50.988 }, { -114.125, 50.992 },
+{ -114.095, 51.008 }, { -114.075, 51.028 }, { -114.052, 51.044 },
+{ -114.042, 51.047 },
+},
+},
+}
+​-- Aspect-corrected shortest distance from (lon, lat) to a polyline
+local function distToPolyline(lon, lat, pts)
+local minDist = math.huge
+for i = 1, #pts - 1 do
+local x1, y1 = pts[i][1], pts[i][2]
+local x2, y2 = pts[i + 1][1], pts[i + 1][2]
+local dx = x2 - x1
+local dy = y2 - y1
+local lenSq = dx * dx + dy * dy
+if lenSq < 1e-9 then lenSq = 1e-9 end
+local t = clamp(((lon - x1) * dx + (lat - y1) * dy) / lenSq, 0.0, 1.0)
+local px = x1 + t * dx
+local py = y1 + t * dy
+local d = hypot((lon - px) * 0.63, lat - py)
+if d < minDist then
+minDist = d
+end
+end
+return minDist
+end
+​--[[
+Computes Calgary terrain elevation in meters above sea level (ASL) at any
+(lon, lat) coordinate. Models:
+- Westward foothills slope (East ~1,042m -> West ~1,155m)
+- Rolling prairie undulation
+- Nose Hill Park Plateau (~1,225m)
+- Signal Hill / Broadcast Hill Foothills Ridge (~1,255m)
+- Canada Olympic Park / WinSport Ridge
+- Bow River Valley carving
+- Elbow River Valley carving
+- Glenmore Reservoir basin (~1,072m)
+- Fish Creek Valley carving
+]]
+function CalgaryWorld.getElevation(lon, lat)
+-- 1. Base westward foothills rise + gentle north/south tilt
+local westFactor = clamp((-113.88 - lon) / 0.40, 0.0, 1.0)
+local elev = 1042.0 + westFactor * 105.0 + (lat - 50.86) * 38.0
+​-- 2. Subtle rolling prairie & foothills undulation
+elev = elev + math.sin(lon * 42.0) * math.cos(lat * 48.0) * 6.5
+elev = elev + math.sin(lon * 95.0 + lat * 80.0) * 2.8
+​-- 3. Nose Hill Park prominent plateau (NW, ~1,225m)
+local dNose = hypot((lon - (-114.112)) * 0.63, lat - 51.112)
+if dNose < 0.055 then
+local t = math.cos((dNose / 0.055) * (math.pi * 0.5))
+elev = elev + (t * t * 115.0)
+end
+​-- 4. Signal Hill / Broadcast Hill western foothills ridge (SW/NW, ~1,255m)
+local dSignal = hypot((lon - (-114.205)) * 0.63, lat - 51.032)
+if dSignal < 0.06 then
+local t = math.cos((dSignal / 0.06) * (math.pi * 0.5))
+elev = elev + (t * t * 92.0)
+end
+​-- 5. Canada Olympic Park (WinSport) ridge (NW)
+local dCOP = hypot((lon - (-114.215)) * 0.63, lat - 51.078)
+if dCOP < 0.045 then
+local t = math.cos((dCOP / 0.045) * (math.pi * 0.5))
+elev = elev + (t * t * 75.0)
+end
+​-- 6. Bow River valley carving
+local dBow = distToPolyline(lon, lat, CalgaryWorld.RIVER_POLYLINES.bow_river.points)
+if dBow < 0.026 then
+local t = math.cos((dBow / 0.026) * (math.pi * 0.5))
+local valleyFloor = 1022.0 + math.max(0.0, (lat - 50.86) * 85.0)
+local blend = t * t * 0.85
+elev = elev * (1.0 - blend) + valleyFloor * blend
+end
+​-- 7. Elbow River valley carving
+local dElbow = distToPolyline(lon, lat, CalgaryWorld.RIVER_POLYLINES.elbow_river.points)
+if dElbow < 0.018 then
+local t = math.cos((dElbow / 0.018) * (math.pi * 0.5))
+local floor = 1040.0 + math.max(0.0, (-114.05 - lon) * 160.0)
+local blend = t * t * 0.78
+elev = elev * (1.0 - blend) + floor * blend
+end
+​-- 8. Glenmore Reservoir basin (SW)
+local dGlen = hypot((lon - (-114.112)) * 0.63, lat - 50.992)
+if dGlen < 0.02 then
+local t = math.cos((dGlen / 0.02) * (math.pi * 0.5))
+local blend = t * t * 0.80
+elev = elev * (1.0 - blend) + 1072.0 * blend
+end
+​-- 9. Fish Creek valley carving (SE/SW)
+local dFish = math.abs(lat - (50.922 + (lon + 114.08) * 0.08))
+if dFish < 0.012 and lon > -114.14 and lon < -113.99 then
+local t = math.cos((dFish / 0.012) * (math.pi * 0.5))
+elev = elev - (t * t * 28.0)
+end
+​return round(clamp(elev, 1018.0, 1265.0), 2)
+end
+​-- Named Foothills & Topographic Relief Features
+function CalgaryWorld.buildFoothillsFeatures()
+local features = {
+{ id = "foothills-signal-hill",  name = "Signal Hill / Broadcast Hill Ridge", quad = "SW", lon = -114.205, lat = 51.032, radiusMeters = 4500 },
+{ id = "foothills-nose-hill",    name = "Nose Hill Park Plateau",             quad = "NW", lon = -114.112, lat = 51.112, radiusMeters = 4100 },
+{ id = "foothills-cop-ridge",    name = "Canada Olympic Park Ridge",          quad = "NW", lon = -114.215, lat = 51.078, radiusMeters = 3300 },
+{ id = "foothills-west-edge",    name = "Western Foothills Approach",         quad = "NW", lon = -114.270, lat = 51.140, radiusMeters = 5000 },
+{ id = "valley-bow-downtown",    name = "Bow River Valley (Downtown)",        quad = "NW", lon = -114.062, lat = 51.052, radiusMeters = 1200 },
+{ id = "valley-elbow-mission",   name = "Elbow River Valley",                 quad = "SW", lon = -114.075, lat = 51.028, radiusMeters = 1000 },
+{ id = "basin-glenmore",         name = "Glenmore Reservoir Basin",           quad = "SW", lon = -114.112, lat = 50.992, radiusMeters = 1500 },
+{ id = "valley-fish-creek",      name = "Fish Creek Valley",                  quad = "SE", lon = -114.030, lat = 50.922, radiusMeters = 2800 },
+{ id = "plains-ne-prairie",      name = "Northeast Prairie Plains",           quad = "NE", lon = -113.940, lat = 51.120, radiusMeters = 6000 },
+}
+​for _, f in ipairs(features) do
+f.elevationMeters = CalgaryWorld.getElevation(f.lon, f.lat)
+f.localMeters = CalgaryWorld.projectToLocalMeters(f.lon, f.lat, f.elevationMeters)
+local sx, sz = CalgaryWorld.lonLatToXZ(f.lon, f.lat)
+f.scenePos = { x = sx, y = CalgaryWorld.elevToY(f.elevationMeters), z = sz }
+end
+​return features
+end
+​-- Generates a full (gridSize x gridSize) terrain heightmap for a quadrant
+function CalgaryWorld.generateTerrainGrid(quadrant, gridSize)
+local bbox = CalgaryWorld.QUADRANT_BBOXES[quadrant]
+if not bbox then
+error("Unknown quadrant: " .. tostring(quadrant))
+end
+​local size = gridSize or CalgaryWorld.Config.TERRAIN_GRID_SIZE
+local vertices = {}
+local minElev = math.huge
+local maxElev = -math.huge
+​for r = 0, size - 1 do
+local lat = bbox.minLat + (r / (size - 1)) * (bbox.maxLat - bbox.minLat)
+for c = 0, size - 1 do
+local lon = bbox.minLon + (c / (size - 1)) * (bbox.maxLon - bbox.minLon)
+local elev = CalgaryWorld.getElevation(lon, lat)
+if elev < minElev then minElev = elev end
+if elev > maxElev then maxElev = elev end
+​local sx, sz = CalgaryWorld.lonLatToXZ(lon, lat)
+vertices[#vertices + 1] = {
+row = r,
+col = c,
+lon = round(lon, 6),
+lat = round(lat, 6),
+elevMeters = elev,
+sceneX = sx,
+sceneY = CalgaryWorld.elevToY(elev),
+sceneZ = sz,
+}
+end
+end
+​return {
+quadrant = quadrant,
+rows = size,
+cols = size,
+bbox = bbox,
+minElevationMeters = minElev,
+maxElevationMeters = maxElev,
+vertices = vertices,
+}
+end
+​-- ============================================================================
+-- 4. Street, Arterial, Huntington Hills & Pathway 3D Elevation Builder
+-- ============================================================================
+​CalgaryWorld.MAJOR_ARTERIALS = {
+{
+id = "stoney-trail",
+name = "Stoney Trail Ring Road",
+roadKind = "Trail",
+points = {
+{ -114.23, 51.14 }, { -114.15, 51.175 }, { -114.062, 51.18 },
+{ -113.95, 51.17 }, { -113.91, 51.10  }, { -113.91,  51.00 },
+{ -113.94, 50.89 }, { -114.062, 50.885 }, { -114.18, 50.92 },
+{ -114.23, 51.02 }, { -114.23, 51.14  },
+},
+},
+{
+id = "deerfoot-trail",
+name = "Deerfoot Trail (Hwy 2)",
+roadKind = "Trail",
+points = {
+{ -114.02, 51.20 }, { -114.035, 51.12 }, { -114.032, 51.05 },
+{ -114.018, 50.98 }, { -113.98, 50.86 },
+},
+},
+{
+id = "crowchild-trail",
+name = "Crowchild Trail",
+roadKind = "Trail",
+points = {
+{ -114.25, 51.14 }, { -114.16, 51.10 }, { -114.115, 51.06 },
+{ -114.105, 51.02 }, { -114.11, 50.98 },
+},
+},
+{
+id = "16-ave-trans-canada",
+name = "16 Ave / Trans-Canada Hwy",
+roadKind = "Avenue",
+points = {
+{ -114.28, 51.085 }, { -114.16, 51.072 }, { -114.062, 51.067 }, { -113.88, 51.067 },
+},
+},
+{
+id = "glenmore-trail",
+name = "Glenmore Trail",
+roadKind = "Trail",
+points = {
+{ -114.24, 51.005 }, { -114.14, 51.00 }, { -114.062, 50.994 }, { -113.90, 50.982 },
+},
+},
+{
+id = "macleod-trail",
+name = "Macleod Trail",
+roadKind = "Trail",
+points = {
+{ -114.063, 51.045 }, { -114.068, 50.99 }, { -114.072, 50.92 }, { -114.055, 50.86 },
+},
+},
+{
+id = "sarcee-trail",
+name = "Sarcee Trail",
+roadKind = "Trail",
+points = {
+{ -114.165, 51.165 }, { -114.162, 51.09 }, { -114.172, 51.02 }, { -114.155, 50.97 },
+},
+},
+{
+id = "14-st-nw-sw",
+name = "14 St NW & SW",
+roadKind = "Street",
+points = {
+{ -114.095, 51.155 }, { -114.095, 51.05 }, { -114.095, 50.94 },
+},
+},
+{
+id = "centre-st",
+name = "Centre St N & S",
+roadKind = "Street",
+points = {
+{ -114.0625, 51.16 }, { -114.0625, 51.05 }, { -114.0625, 50.97 },
+},
+},
+{
+id = "john-laurie-blvd-nw",
+name = "John Laurie Blvd NW",
+roadKind = "Boulevard",
+points = {
+{ -114.165, 51.115 }, { -114.12, 51.095 }, { -114.07, 51.088 },
+},
+},
+}
+​-- Named Northwest Calgary Community Streets (Huntington Hills & Thorncliffe)
+CalgaryWorld.COMMUNITY_STREETS_NW = {
+{ id = "huntercrest-rd-nw",  name = "Huntercrest Rd NW",  roadKind = "Road",   points = { { -114.079, 51.124 }, { -114.078, 51.116 }, { -114.076, 51.111 } } },
+{ id = "hunterview-dr-nw",   name = "Hunterview Dr NW",   roadKind = "Drive",  points = { { -114.088, 51.126 }, { -114.082, 51.121 }, { -114.079, 51.117 } } },
+{ id = "hunterdale-rd-nw",   name = "Hunterdale Rd NW",   roadKind = "Road",   points = { { -114.090, 51.122 }, { -114.086, 51.117 } } },
+{ id = "hunterwood-rd-nw",   name = "Hunterwood Rd NW",   roadKind = "Road",   points = { { -114.069, 51.124 }, { -114.069, 51.116 } } },
+{ id = "thornaby-way-nw",    name = "Thornaby Way NW",    roadKind = "Way",    points = { { -114.070, 51.106 }, { -114.074, 51.101 } } },
+{ id = "ave-64-nw",          name = "64 Ave NW",          roadKind = "Avenue", points = { { -114.094, 51.109 }, { -114.078, 51.110 }, { -114.063, 51.110 } } },
+{ id = "ave-68-nw",          name = "68 Ave NW",          roadKind = "Avenue", points = { { -114.077, 51.114 }, { -114.063, 51.114 } } },
+{ id = "ave-71-nw",          name = "71 Ave NW",          roadKind = "Avenue", points = { { -114.074, 51.119 }, { -114.063, 51.119 } } },
+{ id = "ave-72-nw",          name = "72 Ave NW",          roadKind = "Avenue", points = { { -114.086, 51.122 }, { -114.078, 51.123 } } },
+{ id = "st-8-nw",            name = "8 St NW",            roadKind = "Street", points = { { -114.075, 51.124 }, { -114.075, 51.114 } } },
+{ id = "thorneycroft-dr-nw", name = "Thorneycroft Dr NW", roadKind = "Drive",  points = { { -114.086, 51.103 }, { -114.076, 51.102 }, { -114.068, 51.101 } } },
+{ id = "tipton-rd-nw",       name = "Tipton Rd NW",       roadKind = "Road",   points = { { -114.079, 51.102 }, { -114.081, 51.097 } } },
+{ id = "tipton-pl-nw",       name = "Tipton Pl NW",       roadKind = "Place",  points = { { -114.080, 51.100 }, { -114.082, 51.099 }, { -114.083, 51.0995 } } },
+}
+​-- Regional Greenway Pathways
+CalgaryWorld.PATHWAYS = {
+{
+id = "bow-river-pathway",
+name = "Bow River Regional Pathway",
+roadKind = "Pathway",
+points = (function()
+local pts = {}
+for _, p in ipairs(CalgaryWorld.RIVER_POLYLINES.bow_river.points) do
+pts[#pts + 1] = { p[1] + 0.003, p[2] + 0.002 }
+end
+return pts
+end)(),
+},
+{
+id = "elbow-river-pathway",
+name = "Elbow River Pathway",
+roadKind = "Pathway",
+points = (function()
+local pts = {}
+for _, p in ipairs(CalgaryWorld.RIVER_POLYLINES.elbow_river.points) do
+pts[#pts + 1] = { p[1] + 0.002, p[2] - 0.002 }
+end
+return pts
+end)(),
+},
+{
+id = "nose-hill-perimeter-loop",
+name = "Nose Hill Perimeter Trail",
+roadKind = "Pathway",
+points = {
+{ -114.135, 51.112 }, { -114.122, 51.132 }, { -114.095, 51.130 },
+{ -114.088, 51.105 }, { -114.112, 51.092 }, { -114.135, 51.112 },
+},
+},
+}
+​-- Densifies a 2D polyline and computes full 3D elevation & slope metrics
+local function buildElevatedPolyline(def, layer, stepsPerSeg)
+local steps = stepsPerSeg or 6
+local pts3D = {}
+local raw = def.points
+​for i = 1, #raw - 1 do
+local lon1, lat1 = raw[i][1], raw[i][2]
+local lon2, lat2 = raw[i + 1][1], raw[i + 1][2]
+for s = 0, steps - 1 do
+local t = s / steps
+local lon = lon1 + (lon2 - lon1) * t
+local lat = lat1 + (lat2 - lat1) * t
+local elev = CalgaryWorld.getElevation(lon, lat)
+local sx, sz = CalgaryWorld.lonLatToXZ(lon, lat)
+pts3D[#pts3D + 1] = {
+lon = round(lon, 6),
+lat = round(lat, 6),
+elevMeters = elev,
+sceneX = sx,
+sceneY = CalgaryWorld.elevToY(elev),
+sceneZ = sz,
+}
+end
+end
+​local last = raw[#raw]
+local lastElev = CalgaryWorld.getElevation(last[1], last[2])
+local lx, lz = CalgaryWorld.lonLatToXZ(last[1], last[2])
+pts3D[#pts3D + 1] = {
+lon = round(last[1], 6),
+lat = round(last[2], 6),
+elevMeters = lastElev,
+sceneX = lx,
+sceneY = CalgaryWorld.elevToY(lastElev),
+sceneZ = lz,
+}
+​local len2D, len3D, maxGrade = 0.0, 0.0, 0.0
+local minE, maxE = math.huge, -math.huge
+​for i = 1, #pts3D do
+local e = pts3D[i].elevMeters
+if e < minE then minE = e end
+if e > maxE then maxE = e end
+​if i > 1 then
+local prev = pts3D[i - 1]
+local curr = pts3D[i]
+local d2D = CalgaryWorld.haversineMeters(prev.lon, prev.lat, curr.lon, curr.lat)
+local dZ = curr.elevMeters - prev.elevMeters
+local d3D = math.sqrt(d2D * d2D + dZ * dZ)
+len2D = len2D + d2D
+len3D = len3D + d3D
+if d2D >= 2.0 then
+local grade = (math.abs(dZ) / d2D) * 100.0
+if grade > maxGrade then maxGrade = grade end
+end
+end
+end
+​local mid = pts3D[math.max(1, math.floor(#pts3D / 2))]
+return {
+id = def.id,
+name = def.name,
+roadKind = def.roadKind,
+layer = layer,
+quadrant = CalgaryWorld.inferQuadrant(mid.lon, mid.lat),
+startElevationMeters = pts3D[1].elevMeters,
+endElevationMeters = pts3D[#pts3D].elevMeters,
+minElevationMeters = minE,
+maxElevationMeters = maxE,
+elevationDeltaMeters = round(pts3D[#pts3D].elevMeters - pts3D[1].elevMeters, 2),
+length2DMeters = round(len2D, 1),
+length3DMeters = round(len3D, 1),
+maxGradePercent = round(maxGrade, 2),
+points3D = pts3D,
+}
+end
+​-- Generates all major arterials, named NW community streets, and procedural residential grids
+function CalgaryWorld.buildAllStreets()
+local major = {}
+local community = {}
+local residential = {}
+local pathways = {}
+​for _, def in ipairs(CalgaryWorld.MAJOR_ARTERIALS) do
+major[#major + 1] = buildElevatedPolyline(def, "major", 8)
+end
+​for _, def in ipairs(CalgaryWorld.COMMUNITY_STREETS_NW) do
+community[#community + 1] = buildElevatedPolyline(def, "community", 4)
+end
+​for _, def in ipairs(CalgaryWorld.PATHWAYS) do
+pathways[#pathways + 1] = buildElevatedPolyline(def, "pathway", 6)
+end
+​-- Procedural residential street grid across all 4 quadrants (matching 3D viewer)
+local resIndex = 0
+for _, q in ipairs(CalgaryWorld.QUADRANTS) do
+local b = CalgaryWorld.QUADRANT_BBOXES[q]
+local padLon, padLat = 0.025, 0.020
+local stepLon, stepLat = 0.014, 0.011
+​local lon = b.minLon + padLon
+while lon < b.maxLon - padLon do
+local lat = b.minLat + padLat
+while lat < b.maxLat - padLat do
+-- Skip inside Nose Hill Park core
+if hypot((lon - (-114.112)) * 0.63, lat - 51.112) >= 0.028 then
+local e1 = CalgaryWorld.getElevation(lon, lat)
+local lon2 = lon + stepLon * 0.85
+local lat2 = lat + stepLat * 0.85
+local e2 = CalgaryWorld.getElevation(lon2, lat)
+local e3 = CalgaryWorld.getElevation(lon, lat2)
+​-- East-West Avenue segment
+resIndex = resIndex + 1
+local dEW = CalgaryWorld.haversineMeters(lon, lat, lon2, lat)
+residential[#residential + 1] = {
+id = string.format("%s-res-%d", string.lower(q), resIndex),
+name = string.format("%s Local Ave %d", q, resIndex),
+roadKind = "Avenue",
+layer = "local",
+quadrant = q,
+startCoord = { lon = round(lon, 6), lat = round(lat, 6), elevMeters = e1 },
+endCoord = { lon = round(lon2, 6), lat = round(lat, 6), elevMeters = e2 },
+elevationDeltaMeters = round(e2 - e1, 2),
+length2DMeters = round(dEW, 1),
+maxGradePercent = round(dEW > 1 and (math.abs(e2 - e1) / dEW) * 100.0 or 0.0, 2),
+}
+​-- North-South Street segment
+resIndex = resIndex + 1
+local dNS = CalgaryWorld.haversineMeters(lon, lat, lon, lat2)
+residential[#residential + 1] = {
+id = string.format("%s-res-%d", string.lower(q), resIndex),
+name = string.format("%s Local St %d", q, resIndex),
+roadKind = "Street",
+layer = "local",
+quadrant = q,
+startCoord = { lon = round(lon, 6), lat = round(lat, 6), elevMeters = e1 },
+endCoord = { lon = round(lon, 6), lat = round(lat2, 6), elevMeters = e3 },
+elevationDeltaMeters = round(e3 - e1, 2),
+length2DMeters = round(dNS, 1),
+maxGradePercent = round(dNS > 1 and (math.abs(e3 - e1) / dNS) * 100.0 or 0.0, 2),
+}
+end
+lat = lat + stepLat
+end
+lon = lon + stepLon
+end
+end
+​return {
+major = major,
+communityNW = community,
+residential = residential,
+pathways = pathways,
+}
+end
+​-- ============================================================================
+-- 5. Buildings & Downtown Skyline 3D Elevation Builder
+-- ============================================================================
+​function CalgaryWorld.buildAllBuildings()
+local buildings = {}
+local cfg = CalgaryWorld.Config
+​-- Downtown core center (matches calgary-3d-viewer.html)
+local dtLon, dtLat = -114.070, 51.047
+local dtX, dtZ = CalgaryWorld.lonLatToXZ(dtLon, dtLat)
+local dtBaseElev = CalgaryWorld.getElevation(dtLon, dtLat)
+​-- 1. All 48 Downtown Core Towers (exact deterministic port of 3D viewer)
+for i = 0, 47 do
+local angle = seedRand(i + 1) * math.pi * 2.0
+local radius = (seedRand(i + 50) ^ 0.7) * 14.0
+local bx = dtX + math.cos(angle) * radius * 1.4
+local bz = dtZ + math.sin(angle) * radius * 0.75
+local distFromCore = hypot(bx - dtX, bz - dtZ)
+​-- Scene units -> real-world meters (1 scene unit = 100m horizontal; tower height scaled to ~15m/unit for skyline)
+local hScene = math.max(1.8, (14.0 - distFromCore * 0.65) * (0.55 + seedRand(i + 100) * 0.9))
+local wScene = 1.0 + seedRand(i + 200) * 1.4
+local dScene = 1.0 + seedRand(i + 300) * 1.4
+​local bLon = cfg.ORIGIN_LON + bx / (cfg.METERS_PER_DEG_LON * cfg.SCENE_SCALE)
+local bLat = cfg.ORIGIN_LAT - bz / (cfg.METERS_PER_DEG_LAT * cfg.SCENE_SCALE)
+local groundElev = CalgaryWorld.getElevation(bLon, bLat)
+local heightMeters = round(hScene * 15.0, 1) -- ~27m to ~245m realistic skyscraper range
+local roofElev = round(groundElev + heightMeters, 2)
+​buildings[#buildings + 1] = {
+id = string.format("dt-tower-%02d", i + 1),
+name = string.format("Downtown Tower %02d", i + 1),
+category = "Skyscraper",
+quadrant = CalgaryWorld.inferQuadrant(bLon, bLat),
+lon = round(bLon, 6),
+lat = round(bLat, 6),
+groundElevationMeters = groundElev,
+heightMeters = heightMeters,
+roofElevationMeters = roofElev,
+widthMeters = round(wScene * 35.0, 1),
+depthMeters = round(dScene * 35.0, 1),
+scenePos = {
+x = round(bx, 3),
+y = CalgaryWorld.elevToY(dtBaseElev),
+z = round(bz, 3),
+},
+sceneSize = {
+w = round(wScene, 3),
+h = round(hScene, 3),
+d = round(dScene, 3),
+},
+}
+end
+​-- 2. Iconic Calgary Tower (multi-part geometry, 190.8m real height)
+local ctLon, ctLat = -114.0631, 51.0443
+local ctX, ctZ = CalgaryWorld.lonLatToXZ(ctLon, ctLat)
+local ctGround = CalgaryWorld.getElevation(ctLon, ctLat)
+buildings[#buildings + 1] = {
+id = "landmark-calgary-tower",
+name = "Calgary Tower",
+category = "Landmark",
+quadrant = "SW",
+lon = ctLon,
+lat = ctLat,
+groundElevationMeters = ctGround,
+heightMeters = 190.8,
+roofElevationMeters = round(ctGround + 190.8, 2),
+widthMeters = 15.0,
+depthMeters = 15.0,
+scenePos = { x = ctX, y = CalgaryWorld.elevToY(ctGround), z = ctZ },
+parts = {
+{ part = "shaft",           heightMeters = 135.0, radiusBottom = 7.0,  radiusTop = 4.5 },
+{ part = "observationDeck", heightMeters = 14.0,  radiusBottom = 12.0, radiusTop = 15.0 },
+{ part = "flameCrown",      heightMeters = 8.0,   radiusBottom = 9.5,  radiusTop = 8.5 },
+{ part = "spire",           heightMeters = 33.8,  radiusBottom = 1.8,  radiusTop = 0.2 },
+},
+}
+​-- 3. Community Landmarks from NW Capture & City Reference
+local landmarks = {
+{ id = "bldg-huntington-hills-school", name = "Huntington Hills School",       category = "School",    lon = -114.0765, lat = 51.1142, heightMeters = 10.5, w = 65, d = 40 },
+{ id = "bldg-st-henry-elementary",     name = "St Henry Elementary School",    category = "School",    lon = -114.0840, lat = 51.1255, heightMeters = 9.5,  w = 55, d = 35 },
+{ id = "bldg-good-shepherd-church",    name = "Good Shepherd Moravian Church", category = "Community", lon = -114.0762, lat = 51.1095, heightMeters = 12.0, w = 32, d = 24 },
+{ id = "bldg-grace-city-church",       name = "Grace City Church",             category = "Community", lon = -114.0725, lat = 51.1128, heightMeters = 11.0, w = 34, d = 26 },
+{ id = "bldg-glenmore-dam",            name = "Glenmore Dam Structure",        category = "Civic",     lon = -114.0945, lat = 51.0005, heightMeters = 18.0, w = 220, d = 18 },
+}
+​for _, lm in ipairs(landmarks) do
+local gElev = CalgaryWorld.getElevation(lm.lon, lm.lat)
+local sx, sz = CalgaryWorld.lonLatToXZ(lm.lon, lm.lat)
+buildings[#buildings + 1] = {
+id = lm.id,
+name = lm.name,
+category = lm.category,
+quadrant = CalgaryWorld.inferQuadrant(lm.lon, lm.lat),
+lon = lm.lon,
+lat = lm.lat,
+groundElevationMeters = gElev,
+heightMeters = lm.heightMeters,
+roofElevationMeters = round(gElev + lm.heightMeters, 2),
+widthMeters = lm.w,
+depthMeters = lm.d,
+scenePos = { x = sx, y = CalgaryWorld.elevToY(gElev), z = sz },
+}
+end
+​return buildings
+end
+​-- ============================================================================
+-- 6. Rivers, Reservoir & Park Zones with 3D Elevations
+-- ============================================================================
+​function CalgaryWorld.buildWaterAndParks()
+local rivers = {}
+for key, rDef in pairs(CalgaryWorld.RIVER_POLYLINES) do
+local sampled = {}
+for _, pt in ipairs(rDef.points) do
+local e = CalgaryWorld.getElevation(pt[1], pt[2])
+local sx, sz = CalgaryWorld.lonLatToXZ(pt[1], pt[2])
+sampled[#sampled + 1] = {
+lon = pt[1],
+lat = pt[2],
+elevMeters = e,
+sceneX = sx,
+sceneY = CalgaryWorld.elevToY(e),
+sceneZ = sz,
+}
+end
+rivers[key] = {
+name = rDef.name,
+widthMeters = rDef.widthMeters,
+points3D = sampled,
+}
+end
+​local parks = {
+{ id = "park-nose-hill",     name = "Nose Hill Park",     quadrant = "NW", lon = -114.112, lat = 51.112, radiusX = 1600, radiusZ = 1300 },
+{ id = "park-confederation", name = "Confederation Park", quadrant = "NW", lon = -114.082, lat = 51.074, radiusX = 500,  radiusZ = 350 },
+{ id = "park-fish-creek",    name = "Fish Creek Park",    quadrant = "SE", lon = -114.030, lat = 50.922, radiusX = 1800, radiusZ = 550 },
+{ id = "water-glenmore",     name = "Glenmore Reservoir", quadrant = "SW", lon = -114.112, lat = 50.992, radiusX = 1050, radiusZ = 560 },
+}
+​for _, pk in ipairs(parks) do
+local e = CalgaryWorld.getElevation(pk.lon, pk.lat)
+local sx, sz = CalgaryWorld.lonLatToXZ(pk.lon, pk.lat)
+pk.elevationMeters = e
+pk.scenePos = { x = sx, y = CalgaryWorld.elevToY(e), z = sz }
+end
+​return { rivers = rivers, parks = parks }
+end
+​-- ============================================================================
+-- 7. Master World Builder
+-- ============================================================================
+​function CalgaryWorld.buildAll(options)
+options = options or {}
+local gridSize = options.gridSize or CalgaryWorld.Config.TERRAIN_GRID_SIZE
+​local terrain = {}
+local totalTerrainVertices = 0
+local globalMinE, globalMaxE = math.huge, -math.huge
+​for _, q in ipairs(CalgaryWorld.QUADRANTS) do
+local grid = CalgaryWorld.generateTerrainGrid(q, gridSize)
+terrain[q] = grid
+totalTerrainVertices = totalTerrainVertices + #grid.vertices
+if grid.minElevationMeters < globalMinE then globalMinE = grid.minElevationMeters end
+if grid.maxElevationMeters > globalMaxE then globalMaxE = grid.maxElevationMeters end
+end
+​local foothills = CalgaryWorld.buildFoothillsFeatures()
+local streets = CalgaryWorld.buildAllStreets()
+local buildings = CalgaryWorld.buildAllBuildings()
+local waterParks = CalgaryWorld.buildWaterAndParks()
+​return {
+config = CalgaryWorld.Config,
+terrain = terrain,
+foothills = foothills,
+streets = streets,
+buildings = buildings,
+rivers = waterParks.rivers,
+parks = waterParks.parks,
+stats = {
+terrainVertices = totalTerrainVertices,
+minElevationMeters = globalMinE,
+maxElevationMeters = globalMaxE,
+majorArterials = #streets.major,
+communityStreetsNW = #streets.communityNW,
+residentialSegments = #streets.residential,
+pathways = #streets.pathways,
+buildings = #buildings,
+parks = #waterParks.parks,
+},
+}
+end
+​-- ============================================================================
+-- 8. Optional Roblox / Luau 3D Spawner (Safe No-Op in Standard Lua)
+-- ============================================================================
+​function CalgaryWorld.spawnInRoblox(world, parentFolder)
+if not (Instance and Vector3 and Color3) then
+return false, "Roblox/Luau APIs not detected (running in standard Lua)."
+end
+​local root = parentFolder or Instance.new("Folder")
+root.Name = "Calgary3DWorld"
+​-- Spawn buildings as anchored 3D parts
+local bFolder = Instance.new("Folder")
+bFolder.Name = "Buildings"
+bFolder.Parent = root
+​for _, b in ipairs(world.buildings) do
+local part = Instance.new("Part")
+part.Name = b.name
+part.Anchored = true
+local h = (b.sceneSize and b.sceneSize.h) or (b.heightMeters / 15.0)
+local w = (b.sceneSize and b.sceneSize.w) or (b.widthMeters / 35.0)
+local d = (b.sceneSize and b.sceneSize.d) or (b.depthMeters / 35.0)
+part.Size = Vector3.new(w * 4, h * 4, d * 4)
+part.Position = Vector3.new(b.scenePos.x * 4, (b.scenePos.y + h * 0.5) * 4, b.scenePos.z * 4)
+part.Color = (b.category == "Landmark") and Color3.fromRGB(248, 250, 252) or Color3.fromRGB(56, 189, 248)
+part.Parent = bFolder
+end
+​if workspace and not root.Parent then
+root.Parent = workspace
+end
+​return true, root
+end
+​-- ============================================================================
+-- 9. Standalone CLI Telemetry Output
+-- ============================================================================
+​local function printSummaryReport(world)
+print("")
+print("  CALGARY 3D WORLD DATA ENGINE (LUA)")
+print("")
+print(string.format("  Elevation Span     : %.2f m to %.2f m ASL",
+world.stats.minElevationMeters, world.stats.maxElevationMeters))
+print(string.format("  Terrain Vertices   : %d (%dx%d x 4 quadrants)",
+world.stats.terrainVertices,
+CalgaryWorld.Config.TERRAIN_GRID_SIZE,
+CalgaryWorld.Config.TERRAIN_GRID_SIZE))
+print(string.format("  Major Arterials    : %d", world.stats.majorArterials))
+print(string.format("  NW Community Roads : %d", world.stats.communityStreetsNW))
+print(string.format("  Residential Segs   : %d", world.stats.residentialSegments))
+print(string.format("  Regional Pathways  : %d", world.stats.pathways))
+print(string.format("  3D Buildings       : %d", world.stats.buildings))
+​print("\n--- FOOTHILLS & VALLEY ELEVATIONS (ASL) ---")
+for _, f in ipairs(world.foothills) do
+print(string.format("  [%-2s] %-36s : %7.2f m", f.quad, f.name, f.elevationMeters))
+end
+​print("\n--- MAJOR ARTERIALS (3D ELEVATION & MAX SLOPE GRADE) ---")
+for _, r in ipairs(world.streets.major) do
+print(string.format("  %-26s | %6.1f-%6.1fm | Delta %+6.1fm | Max Grade %4.1f%%",
+r.name, r.minElevationMeters, r.maxElevationMeters, r.elevationDeltaMeters, r.maxGradePercent))
+end
+​print("\n--- HUNTINGTON HILLS / THORNCLIFFE NW STREETS ---")
+for _, r in ipairs(world.streets.communityNW) do
+print(string.format("  %-20s (%-6s) | %6.1f-%6.1fm | Max Grade %4.1f%%",
+r.name, r.roadKind, r.minElevationMeters, r.maxElevationMeters, r.maxGradePercent))
+end
+​print("\n--- SAMPLE BUILDINGS (GROUND ASL + HEIGHT -> ROOF ASL) ---")
+for i = 1, math.min(6, #world.buildings) do
+local b = world.buildings[i]
+print(string.format("  %-28s | Ground %6.1fm + %5.1fm = Roof %6.1fm",
+b.name, b.groundElevationMeters, b.heightMeters, b.roofElevationMeters))
+end
+for _, b in ipairs(world.buildings) do
+if b.category == "Landmark" or b.category == "School" then
+print(string.format("  %-28s | Ground %6.1fm + %5.1fm = Roof %6.1fm",
+b.name, b.groundElevationMeters, b.heightMeters, b.roofElevationMeters))
+end
+end
+print("========================================================================")
+end
+​-- Auto-run summary when executed directly from CLI (lua calgary_3d_world.lua)
+if arg and arg[0] and string.match(arg[0], "calgary_3d_world%.lua$") then
+local world = CalgaryWorld.buildAll()
+printSummaryReport(world)
+end
+​return CalgaryWorld
