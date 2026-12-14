@@ -7,3 +7,5 @@ im going to be combining all the above, then trying to use RUST.
 server/fuel.lua is the server-authoritative fuel ledger and gas sensor module. It tracks remaining liters by vehicle plate, calculates fuel burn and warning states (OK, LOW, CRITICAL, EMPTY) from Config.Vehicles and Config.Sensors.Gas, and processes refueling at "fuel" vendors using State.withLock and the Checks-Effects-Interactions (CEI) pattern.
 
 server/fuel.lua
+##########
+im currently transporting to TypeScript.
